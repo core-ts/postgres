@@ -23,7 +23,7 @@ It provides a small abstraction around PostgreSQL connections and transactions, 
 Install PostgreSQL client support:
 
 ```bash
-npm install pg
+npm install pg postgres-kit
 ```
 
 This library is written in TypeScript and expects a PostgreSQL client compatible with the `pg` package.
@@ -32,7 +32,7 @@ This library is written in TypeScript and expects a PostgreSQL client compatible
 
 ```ts
 import { Pool } from "pg"
-import { PoolManager } from "./index"
+import { PoolManager } from "postgres-kit"
 
 const pool = new Pool({
   host: "localhost",
@@ -47,6 +47,13 @@ const db = new PoolManager(pool)
 const users = await db.query<User>(
   "select id, name from users where active = $1",
   [true],
+)
+
+const affectedRows = await db.execute(
+  {
+    query: "update users set status = $1 where id = $2",
+    params: [true, 100]
+  }
 )
 
 console.log(users)
@@ -72,14 +79,14 @@ interface DB {
   query<T>(
     sql: string,
     args?: any[],
-    m?: StringMap,
+    map?: StringMap,
     bools?: Attribute[],
   ): Promise<T[]>
 
   queryOne<T>(
     sql: string,
     args?: any[],
-    m?: StringMap,
+    map?: StringMap,
     bools?: Attribute[],
   ): Promise<T | null>
 
@@ -365,7 +372,7 @@ The result is mapped to:
 
 ```ts
 {
-  name: "...",
+  name: "Alice",
   createdAt: "..."
 }
 ```
@@ -740,8 +747,8 @@ interface Executor {
   param(i: number): string
   execute(sql: string, args?: any[], ctx?: any): Promise<number>
   executeBatch(statements: Statement[], requireFirstAffected?: boolean, ctx?: any): Promise<number>
-  query<T>(sql: string, args?: any[], m?: StringMap, bools?: Attribute[], ctx?: any): Promise<T[]>
-  queryOne<T>(sql: string, args?: any[], m?: StringMap, bools?: Attribute[], ctx?: any): Promise<T | null>
+  query<T>(sql: string, args?: any[], map?: StringMap, bools?: Attribute[], ctx?: any): Promise<T[]>
+  queryOne<T>(sql: string, args?: any[], map?: StringMap, bools?: Attribute[], ctx?: any): Promise<T | null>
   executeScalar<T>(sql: string, args?: any[], ctx?: any): Promise<T | null>
   count(sql: string, args?: any[], ctx?: any): Promise<number>
 }
@@ -763,8 +770,8 @@ Example:
 
 ```ts
 const user = await db.queryOne<User>(
-    `SELECT id, name, email FROM users WHERE id = $1`,
-    [userId]
+  "SELECT id, name, email FROM users WHERE id = $1",
+  [userId]
 )
 ```
 
@@ -776,8 +783,8 @@ Use `execute()` for commands where you need the affected row count.
 
 ```ts
 const affected = await db.execute(
-    `UPDATE users SET name = $1 WHERE id = $2`,
-    ["John", 100]
+  "UPDATE users SET name = $1 WHERE id = $2",
+  ["Alice", 10]
 )
 ```
 
@@ -787,7 +794,7 @@ For example:
 
 ```ts
 if (affected > 0) {
-    console.log("User updated")
+  console.log("User updated")
 }
 ```
 
@@ -797,13 +804,13 @@ Use `query()` when multiple rows are expected.
 
 ```ts
 interface User {
-    id: number
-    name: string
-    email: string
+  id: number
+  name: string
+  email: string
 }
 
 const users = await db.query<User>(
-    `SELECT id, name, email FROM users ORDER BY id`
+  `SELECT id, name, email FROM users ORDER BY id`
 )
 ```
 
@@ -819,8 +826,8 @@ Use `queryOne()` when only one record is needed.
 
 ```ts
 const user = await db.queryOne<User>(
-    `SELECT id, name, email FROM users WHERE id = $1`,
-    [userId]
+  `SELECT id, name, email FROM users WHERE id = $1`,
+  [userId]
 )
 ```
 
@@ -849,7 +856,7 @@ handleResults()
 `StringMap`:
 ```ts
 export interface StringMap {
-    [key: string]: string
+  [key: string]: string
 }
 ```
 
@@ -907,13 +914,13 @@ A mapping can be supplied:
 
 ```ts
 const users = await db.query<User>(
-    "SELECT user_id, first_name, last_name FROM users",
-    undefined,
-    {
-        user_id: "id",
-        first_name: "firstName",
-        last_name: "lastName"
-    }
+  "SELECT user_id, first_name, last_name FROM users",
+  undefined,
+  {
+    user_id: "id",
+    first_name: "firstName",
+    last_name: "lastName"
+  }
 )
 ```
 
@@ -921,9 +928,9 @@ The result becomes:
 
 ```ts
 {
-    id: 1,
-    firstName: "John",
-    lastName: "Smith"
+  id: 1,
+  firstName: "John",
+  lastName: "Smith"
 }
 ```
 
@@ -945,7 +952,7 @@ Example:
 
 ```ts
 const maxId = await db.executeScalar<number>(
-    "SELECT MAX(id) FROM users"
+  "SELECT MAX(id) FROM users"
 )
 ```
 
@@ -953,7 +960,7 @@ Another example:
 
 ```ts
 const total = await db.executeScalar<number>(
-    "SELECT COUNT(*) FROM users"
+  "SELECT COUNT(*) FROM users"
 )
 ```
 
@@ -971,7 +978,7 @@ For count queries, `count()` provides a convenient numeric API:
 
 ```ts
 const total = await db.count(
-    "SELECT COUNT(*) FROM users"
+  "SELECT COUNT(*) FROM users"
 )
 ```
 
@@ -981,7 +988,7 @@ If the scalar result is `null`, `count()` returns `0`.
 
 ```ts
 const total: number = await db.count(
-    "SELECT COUNT(*) FROM users"
+  "SELECT COUNT(*) FROM users"
 )
 ```
 
@@ -1011,12 +1018,12 @@ The intended application pattern is therefore something like:
 const tx = await db.beginTransaction()
 
 try {
-    await tx.execute(...)
-    await tx.execute(...)
-    await tx.commit()
+  await tx.execute(...)
+  await tx.execute(...)
+  await tx.commit()
 } catch (e) {
-    await tx.rollback()
-    throw e
+  await tx.rollback()
+  throw e
 }
 ```
 
@@ -1026,20 +1033,20 @@ Create a transaction with `beginTransaction()`:
 const tx = await db.beginTransaction()
 
 try {
-    await tx.execute(
-        "UPDATE accounts SET balance = balance - $1 WHERE id = $2",
-        [100, sourceAccountId]
-    )
+  await tx.execute(
+    "UPDATE accounts SET balance = balance - $1 WHERE id = $2",
+    [100, sourceAccountId]
+  )
 
-    await tx.execute(
-        "UPDATE accounts SET balance = balance + $1 WHERE id = $2",
-        [100, destinationAccountId]
-    )
+  await tx.execute(
+    "UPDATE accounts SET balance = balance + $1 WHERE id = $2",
+    [100, destinationAccountId]
+  )
 
-    await tx.commit()
+  await tx.commit()
 } catch (err) {
-    await tx.rollback()
-    throw err
+  await tx.rollback()
+  throw err
 }
 ```
 
@@ -1093,14 +1100,14 @@ This is a good design because multiple statements should generally execute atomi
 For example:
 ```ts
 const statements = [
-    {
-        query: "UPDATE users SET active = false WHERE id = $1",
-        params: [1]
-    },
-    {
-        query: "DELETE FROM sessions WHERE user_id = $1",
-        params: [1]
-    }
+  {
+    query: "UPDATE users SET active = false WHERE id = $1",
+    params: [1]
+  },
+  {
+    query: "DELETE FROM sessions WHERE user_id = $1",
+    params: [1]
+  }
 ]
 
 const affectedRows = await db.executeBatch(statements)
@@ -1181,8 +1188,8 @@ When a transaction or an existing `PoolClient` already exists, `executeBatchWith
 
 ```ts
 await executeBatchWithClient(
-    client,
-    statements
+  client,
+  statements
 )
 ```
 
@@ -1214,54 +1221,55 @@ Example:
 
 ```ts
 await db.execute(
-    `
-    INSERT INTO users(name, metadata)
-    VALUES ($1, $2)
-    `,
-    [
-        "John",
-        {
-            role: "admin"
-        }
-    ]
+  "INSERT INTO users(name, metadata) VALUES ($1, $2)",
+  [
+    "John",
+    {
+      role: "admin"
+    }
+  ]
 )
 ```
 
 When `resource.string` is enabled, object parameters are serialized using `JSON.stringify()`.
 
-## Field Selection
+## Dynamic SQL Field Helpers
 
-`getFields()` can restrict requested fields to an allowed list.
+### `getFields()`
+
+`getFields()` optionally filters a requested field list against an allowed list.
 
 ```ts
 const fields = getFields(
-    ["id", "name", "password"],
-    ["id", "name", "created_at"]
+  ["id", "name", "invalid"],
+  ["id", "name", "email"]
 )
 ```
 
 The resulting fields are:
-
 ```text
 id
 name
 ```
 
-This is useful when building dynamic SQL while restricting fields to a known set.
+### `buildFields()`
 
-`buildFields()` converts the resulting fields into a SQL field list:
+`buildFields()` produces a comma-separated SQL field list.
 
 ```ts
-buildFields(["id", "name"])
+const sqlFields = buildFields(
+  ["id", "name", "invalid"],
+  ["id", "name", "email"]
+)
 ```
 
-returns:
+Result:
 
 ```text
 id,name
 ```
 
-If no valid fields are available, it returns:
+When no valid fields are available, `buildFields()` returns:
 
 ```text
 *
@@ -1286,6 +1294,25 @@ SELECT id, name, status
 FROM users
 ```
 
+### `getMapField()`
+
+`getMapField()` returns a mapped field name when a mapping exists:
+
+```ts
+const field = getMapField(
+  "user_id",
+  {
+    user_id: "id"
+  }
+)
+```
+
+Result:
+
+```text
+id
+```
+
 ## Duplicate-Key Errors
 
 PostgreSQL reports unique constraint violations using error code `23505`.
@@ -1302,34 +1329,18 @@ Example:
 
 ```ts
 try {
-    await db.execute(
-        "INSERT INTO users(email) VALUES ($1)",
-        [email]
-    )
+  await db.execute(
+    "INSERT INTO users(email) VALUES ($1)",
+    [email]
+  )
 } catch (err) {
-    if (err.error === "duplicate") {
-        // Handle duplicate record
-    }
+  if (err.error === "duplicate") {
+    // Handle duplicate record
+  }
 
-    throw err
+  throw err
 }
 ```
-
-## MinDB
-
-For components that only need basic database operations, `MinDB` provides a smaller interface:
-
-```ts
-export interface MinDB {
-  driver: string
-  param(i: number): string
-  execute(sql: string, args?: any[], ctx?: any): Promise<number>
-  executeBatch(statements: Statement[], requireFirstAffected?: boolean, ctx?: any): Promise<number>
-  query<T>(sql: string, args?: any[], m?: StringMap, bools?: Attribute[], ctx?: any): Promise<T[]>
-}
-```
-
-This can be useful when a component does not need transactions, scalar queries, or `queryOne()`.
 
 ## Database Metadata
 
@@ -1337,17 +1348,17 @@ The library defines `Attribute` metadata that can be used by higher-level reposi
 
 ```ts
 interface Attribute {
-    name?: string
-    column?: string
-    type?: DataType
-    default?: string | number | Date | boolean
-    key?: boolean
-    noinsert?: boolean
-    noupdate?: boolean
-    version?: boolean
-    ignored?: boolean
-    true?: string | number
-    false?: string | number
+  name?: string
+  column?: string
+  type?: DataType
+  default?: string | number | Date | boolean
+  key?: boolean
+  noinsert?: boolean
+  noupdate?: boolean
+  version?: boolean
+  ignored?: boolean
+  true?: string | number
+  false?: string | number
 }
 ```
 
@@ -1388,7 +1399,6 @@ Example:
 
 ```typescript
 const checker = new PostgreSQLChecker(pool);
-
 const result = await checker.check();
 ```
 
