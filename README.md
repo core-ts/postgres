@@ -1,5 +1,423 @@
 # postgres-kit
 
+`postgres-kit` is a lightweight TypeScript utility library for working with PostgreSQL in Node.js. It builds on the [`pg`](https://www.npmjs.com/package/pg) driver and provides a small, consistent API for query execution, transactions, batch operations, metadata-driven writes, and a handful of reusable database helpers.
+
+The library is intended to sit between application repositories/services and the PostgreSQL driver. It does not try to be an ORM: SQL remains visible to the application, while `postgres-kit` handles common execution and persistence patterns.
+
+## Features
+
+- A common `DB` / `Executor` API for parameterized SQL execution and querying.
+- Transaction handling through a checked-out `pg.PoolClient`.
+- Batch execution with transaction support and an option to stop when the first statement affects no rows.
+- Metadata-driven insert, upsert, and update SQL generation.
+- Single-record, buffered, and array-based batch writers.
+- Optional mapping from PostgreSQL column names to TypeScript property names.
+- Boolean value normalization for query results and configurable boolean values for writes.
+- PostgreSQL health checks.
+- Small adapters/repositories for string dictionaries, expiring codes/passcodes, and URL lookups.
+
+## Installation
+
+```bash
+npm install postgres-kit
+```
+
+`pg` is declared as a runtime dependency of this package. The application creates and configures the `pg.Pool`; `postgres-kit` receives that pool.
+
+## Quick start
+
+```ts
+import { Pool } from "pg"
+import { PoolManager } from "postgres-kit"
+
+const pool = new Pool({
+  host: process.env.DB_HOST,
+  port: Number(process.env.DB_PORT || 5432),
+  database: process.env.DB_DATABASE,
+  user: process.env.DB_USER,
+  password: process.env.DB_PASSWORD,
+})
+
+const db = new PoolManager(pool)
+
+interface User {
+  id: number
+  name: string
+}
+
+async function findUser(id: string): Promise<User | null> {
+  return db.queryOne<User>(
+    "select id, username from users where id = $1",
+    [id],
+  )
+}
+
+async function createUser(id: string, username: string): Promise<number> {
+  return db.execute(
+    "insert into users (id, username) values ($1, $2)",
+    [id, username],
+  )
+}
+
+async function close(): Promise<void> {
+  await pool.end()
+}
+```
+
+`PoolManager` exposes PostgreSQL's `$1`, `$2`, ... parameter convention through `param()` and provides the methods described below. Values should be passed in the `args` array rather than interpolated into SQL text.
+
+## Core database API
+
+`PoolManager` implements the exported `DB` interface. It wraps a `pg.Pool` and exposes:
+
+| Method | Behavior |
+|---|---|
+| `param(i)` | Returns the PostgreSQL placeholder `$i`. |
+| `execute(sql, args?)` | Executes a statement and returns its affected-row count (`rowCount`, or `0`). |
+| `executeBatch(statements, requireFirstAffected?)` | Executes a list of statements and returns the sum of affected rows. For multiple statements, the pool-based implementation runs them in a transaction. |
+| `query<T>(sql, args?, map?, bools?)` | Returns all rows, optionally mapping column names and normalizing selected boolean properties. |
+| `queryOne<T>(sql, args?, map?, bools?)` | Returns the first row or `null` when there are no rows. |
+| `executeScalar<T>(sql, args?)` | Returns the first column of the first row, or `null` when there is no row. |
+| `count(sql, args?)` | Converts the scalar result to a number; returns `0` when the scalar is `null`. |
+| `beginTransaction()` | Checks out a client, begins a transaction, and returns a `Transaction` executor. |
+
+The `Executor` interface describes the common query/execute methods. `DB` adds `beginTransaction()`. `Transaction` adds `commit()` and `rollback()`.
+
+### Query results
+
+`queryOne` does not throw when the query returns no rows; it returns `null`. `executeScalar` reads the first enumerable property of the first returned row. `count` converts that scalar to a JavaScript number.
+
+The optional `map` parameter is a `StringMap` in the form `{ databaseColumnName: propertyName }`. For example:
+
+```ts
+const user = await db.queryOne<User>(
+  "select id, user_name from users where id = $1",
+  [id],
+  { user_name: "username" },
+)
+```
+
+The returned object has `username` instead of `user_name`.
+
+### Parameter helpers
+
+The `build` module exports `param(i)` and `params(length, from?)`:
+
+```ts
+import { param, params } from "postgres-kit"
+
+param(1)       // "$1"
+params(3)      // ["$1", "$2", "$3"]
+params(3, 2)   // ["$3", "$4", "$5"]
+```
+
+## Transactions
+
+`beginTransaction()` checks out a client from the pool and sends `begin`. The returned object implements the same query/execute methods as `PoolManager`, plus `commit()` and `rollback()`.
+
+```ts
+const tx = await db.beginTransaction()
+
+try {
+  await tx.execute(
+    "insert into users (id, username) values ($1, $2)",
+    ["user-001", "alice"],
+  )
+
+  await tx.execute(
+    "update user_profiles set display_name = $1 where user_id = $2",
+    ["Alice", "user-001"],
+  )
+
+  await tx.commit()
+} catch (error) {
+  await tx.rollback()
+  throw error
+}
+```
+
+`commit()` releases the checked-out client after a successful commit. `rollback()` releases it in a `finally` block. Always finish a transaction with `commit()` or `rollback()` so its client is returned to the pool.
+
+## Batch execution
+
+A batch is an array of `Statement` objects:
+
+```ts
+import { Statement } from "postgres-kit"
+
+const statements: Statement[] = [
+  { query: "update users set username = $1 where id = $2", params: ["alice", "user-001"] },
+  { query: "delete from sessions where user_id = $1", params: ["user-001"] },
+]
+
+const affectedRows = await db.executeBatch(statements)
+```
+
+For the `PoolManager.executeBatch()` path:
+
+- An empty list returns `0`.
+- A single statement is executed directly.
+- Multiple statements are executed on one checked-out client inside a transaction. On failure, the library attempts rollback and then releases the client.
+- The returned number is the sum of statement `rowCount` values.
+- With `requireFirstAffected = true`, statements after the first are skipped when the first statement affects no rows.
+
+There are also lower-level helpers for an already checked-out `PoolClient`:
+
+- `executeBatchWithClientTx(client, statements, requireFirstAffected?)` manages a transaction and releases the supplied client.
+- `executeBatchWithClient(client, statements, requireFirstAffected?)` uses the supplied client without starting or ending a transaction; the caller remains responsible for the client's lifecycle and transaction boundary.
+
+## Metadata and generated SQL
+
+The library exports `Attribute`, `Attributes`, `DataType`, `metadata()`, `buildToSave()`, and `buildToSaveBatch()`.
+
+An `Attributes` object describes how TypeScript properties correspond to database columns and how each property participates in writes.
+
+```ts
+import { Attributes, metadata } from "postgres-kit"
+
+interface User {
+  id: string
+  username: string
+  email?: string | null
+  phone?: string | null
+  dateOfBirth?: Date | null
+}
+
+const userModel: Attributes = {
+  id: { key: true },
+  username: {},
+  email: {},
+  phone: {},
+  dateOfBirth: { column: "date_of_birth" },
+}
+
+const userMetadata = metadata(userModel)
+```
+
+`metadata()` derives:
+
+- `keys`: attributes marked with `key: true`;
+- `fields`: property names not marked `ignored`;
+- `map`: a database-column-to-property mapping when a column name differs from the property name after lowercasing;
+- `bools`: attributes marked with `type: "boolean"`;
+- `version`: the property marked with `version: true`, if present.
+
+Use the derived mapping and boolean metadata when querying:
+
+```ts
+const users = await db.query<User>(
+  "select id, username, email, phone, date_of_birth from users",
+  [],
+  userMetadata.map,
+  userMetadata.bools,
+)
+```
+
+### Attribute options
+
+| Option | Meaning in the implementation |
+|---|---|
+| `column` | Database column name for the property. |
+| `key` | Marks a primary-key property used by generated save SQL. Multiple keys are supported. |
+| `default` | Value used by the insert builder when the object's property is `null` or `undefined`. |
+| `noinsert` | Excludes the property from generated insert columns. |
+| `noupdate` | Excludes the property from generated update assignments. |
+| `ignored` | Excludes the property from generated writes and from `metadata().fields`. |
+| `version` | Marks a version property. Inserts initialize it to `1`; updates increment it and, when a numeric version is supplied, include the supplied version in the update condition. |
+| `type: "boolean"` | Includes the property in boolean result normalization metadata. |
+| `true`, `false` | Configured values used when binding JavaScript booleans in generated SQL. `true` is also used as the comparison value when normalizing a result property. |
+| `name` | Internal property-name field populated by `metadata()` and the SQL builders. |
+
+`DataType` declares additional labels (`date`, `datetime`, `time`, `number`, `integer`, `string`, `text`, `object`, `array`, `binary`, and plural variants). In the inspected implementation, these labels do not trigger general-purpose type conversion. The special metadata behavior is for `type: "boolean"`; generated writes primarily inspect the JavaScript runtime type of each value.
+
+### `buildToSave()` behavior
+
+`buildToSave(obj, table, attributes, ...)` returns a `Statement` containing generated SQL and parameters.
+
+At a high level:
+
+- When no primary keys are configured, it builds an `INSERT`.
+- When a configured primary-key value is missing (`null` or `undefined`), it builds an `INSERT`; with primary keys configured, the insert uses `ON CONFLICT (...) DO NOTHING`.
+- When primary-key values are present, it generally builds an `INSERT ... ON CONFLICT (...) DO UPDATE` statement. If there are no insert columns but there are update assignments, it builds a direct `UPDATE`.
+- `null` values are omitted from insert columns unless a `default` supplies a value. In an update assignment, an explicit `null` is emitted as SQL `NULL`.
+- String and object values are passed as parameters. Finite numeric values and empty strings are emitted directly into the generated SQL. Boolean values are bound as parameters, using each attribute's configured `true`/`false` values when supplied.
+- A version attribute is initialized to `1` on insert and incremented on update. If the object carries a numeric version value, the generated update condition also checks that version value.
+
+The helper generates SQL identifiers from the supplied table and attribute configuration. It does not quote or parameterize table/column identifiers; use trusted, application-controlled identifiers.
+
+## Writers
+
+The package provides three writer classes. They accept a `pg.Pool` directly rather than a `PoolManager`.
+
+### `SQLWriter<T>`
+
+Writes one object using `buildToSave()` and executes the generated statement.
+
+```ts
+import { SQLWriter } from "postgres-kit"
+
+const userWriter = new SQLWriter<User>(pool, "users", userModel)
+const affectedRows = await userWriter.write({ id: "user-001", username: "alice" })
+```
+
+Constructor parameters are `(pool, table, attributes, oneIfSuccess?, map?, buildParam?)`.
+
+- `oneIfSuccess = true` changes the result to `1` when at least one row was affected, otherwise `0`.
+- `map` can transform the object before SQL generation.
+- `buildParam` can override the parameter-placeholder builder; it defaults to PostgreSQL's `$n` placeholders.
+
+### `BatchWriter<T>`
+
+Accepts an array of objects, builds one statement per object, and submits the statements through `executeBatch()`.
+
+```ts
+import { BatchWriter } from "postgres-kit"
+
+const userBatchWriter = new BatchWriter<User>(pool, "users", userModel)
+const affectedRows = await userBatchWriter.write([
+  { id: "user-001", username: "alice" },
+  { id: "user-002", username: "bob" },
+])
+```
+
+Its `write()` result is the total affected-row count reported by batch execution. An optional `map` transforms each object before it is written.
+
+### `BufferedBatchWriter<T>`
+
+Accumulates objects in memory and flushes them once the configured buffer size is reached. The default size is `5000`.
+
+```ts
+import { BufferedBatchWriter } from "postgres-kit"
+
+const writer = new BufferedBatchWriter<User>(
+  pool,
+  "users",
+  userModel,
+  1000,
+)
+
+for (const user of users) {
+  await writer.write(user)
+}
+
+// Flush any remaining objects after the loop.
+await writer.flush()
+```
+
+`write()` returns `0` while the buffer is below its threshold. When the threshold is reached, it calls `flush()`. `flush()` returns the number of buffered objects after a successful batch execution (not the database affected-row count). Call `flush()` at the end of an import to persist any remainder.
+
+## Boolean and object parameter handling
+
+`query()` and `queryOne()` can receive a list of boolean attributes. `handleBool()` normalizes non-boolean values on those properties:
+
+- Without a custom `true` value, the implementation treats `"true"`, `"1"`, `"t"`, `"y"`, and `"on"` as true; other non-null values become false.
+- With a custom `true` value, the result is true only when the returned value equals that configured value.
+
+For write parameters, `toArray()` converts `undefined` and `null` array entries to `null`, preserves `Date` objects, and normally leaves other objects as objects. Setting `resource.string = true` causes non-Date object parameters to be JSON-stringified before being passed to `pg`.
+
+`resource.string` is a static process-wide setting; use it deliberately because it affects parameter conversion for all calls that pass through `toArray()` in the process.
+
+## Health check
+
+`PostgreSQLChecker` implements the `HealthChecker` interface and checks connectivity by acquiring a pool client and running `SELECT 1`.
+
+```ts
+import { PostgreSQLChecker } from "postgres-kit"
+
+const checker = new PostgreSQLChecker(pool, "postgresql", 4500)
+const health = await checker.check()
+// { name: "postgresql", status: "UP", responseTime: ... }
+```
+
+The service name defaults to `"postgresql"` and the timeout defaults to `4500` milliseconds. `check()` returns an object with `name`, `status` (`"UP"` or `"DOWN"`), and `responseTime`; a failed check also includes the error message. It reports failures in the returned health object rather than rethrowing the check error.
+
+## Additional repositories and adapters
+
+### `StringAdapter`
+
+`StringAdapter` (also exported as `StringRepository` and `StringService`) receives a table name, field name, query function, and execute function.
+
+- `load(keyword, max?)` performs a case-insensitive prefix search using `ILIKE`, ordered by the configured field. The default limit is `20`.
+- `save(values)` inserts non-empty strings and ignores conflicts on the configured field.
+
+The table and field names are interpolated into SQL, so they must come from trusted configuration.
+
+### `CodeRepository<ID>`
+
+Stores a code and expiry time keyed by an ID. Its default column names are `id`, `code`, and `expiredat`; alternative names can be provided in the constructor. It exposes:
+
+- `save(id, passcode, expiredAt)`: inserts or updates the code and expiry time for the ID;
+- `load(id)`: returns `{ code, expiredAt }` or `null`;
+- `delete(id)`: deletes the record for the ID.
+
+`PasscodeRepository`, `SqlPasscodeRepository`, and `SqlCodeRepository` are exported aliases implemented as subclasses of `CodeRepository`.
+
+The database dependency is the smaller `MinDB` interface, which requires `param()`, `execute()`, and `query()`.
+
+### `UrlQuery<ID>` and `useUrlQuery()`
+
+`UrlQuery` loads URL records for a list of IDs. It selects the configured ID, URL, name, and display-name columns; the returned `name` uses the display-name column when it is non-null and otherwise falls back to the name column. Rows without a URL are excluded. The default column names are `id`, `url`, `name`, and `displayname`.
+
+`load(ids)` delegates to `query(ids)`. Empty ID lists return an empty array. `useUrlQuery()` constructs a `UrlQuery` and returns its `query` function.
+
+## Exported utility functions
+
+The package also exports the following lower-level helpers from `src/index.ts` and `src/build.ts`:
+
+- SQL execution: `execute`, `query`, `queryOne`, `executeScalar`, `count`;
+- batch execution: `executeBatch`, `executeBatchWithClient`, `executeBatchWithClientTx`;
+- parameter/value handling: `toArray`, `param`, `params`, `toString`;
+- result handling: `handleResults`, `handleBool`, `map`, `mapArray`;
+- field helpers: `getFields`, `buildFields`, `getMapField`, `isEmpty`;
+- metadata and SQL generation: `metadata`, `buildToSave`, `buildToSaveBatch`.
+
+Most applications should start with `PoolManager`, then use the writer/helper classes only where their behavior fits the use case.
+
+## Error behavior
+
+The execute path recognizes PostgreSQL unique-violation errors (`code === "23505"`) and adds `error: "duplicate"` to the error object before rejecting. The same normalization is applied to failures handled by the pool-based batch transaction path. Query errors are rejected as received from `pg`.
+
+## Build and package layout
+
+The package scripts are:
+
+```bash
+npm run build:lib  # runs tsc
+npm run clean:lib  # removes lib/
+```
+
+The package metadata points runtime consumers to `lib/index.js` and TypeScript consumers to `src/index.ts`. The TypeScript configuration emits JavaScript into `lib/` from `src/`.
+
+The inspected package declares TypeScript `^3.3.3333` as a development dependency, while `tsconfig.json` specifies `module: "node16"`. These settings should be checked together: the declared TypeScript 3.x range may not understand that module setting. Align the TypeScript compiler version and `tsconfig.json` before relying on the published build script.
+
+## Scope and design boundaries
+
+- This is a thin PostgreSQL execution/helper library, not a full ORM.
+- It does not define application entities, migrations, schema management, connection configuration, or domain-level validation.
+- Applications own SQL statements and configure the `pg.Pool`.
+- Generated-write metadata is optional; callers can use plain SQL with `PoolManager` instead.
+- The `DataType` union is descriptive metadata, not a general runtime serializer/deserializer for every listed type.
+- Table and column identifiers supplied to SQL builders/adapters are inserted into SQL text. Only data values are sent through PostgreSQL parameters; identifiers must be trusted.
+
+## Source files
+
+| File | Responsibility |
+|---|---|
+| `src/index.ts` | Pool and transaction managers, execution helpers, writers, health checker, and repository/adapters. |
+| `src/build.ts` | PostgreSQL parameter placeholders, attribute metadata, and insert/upsert/update SQL generation. |
+| `src/metadata.ts` | Shared interfaces and types for database execution, statements, attributes, and transactions. |
+
+### Example
+- [admin](https://github.com/fintech-product/admin): SSR Admin Application
+- [admin-service](https://github.com/fintech-product/admin-service): Admin Backend Microservice
+- [sql-simple-modular-sample](https://github.com/source-code-template/sql-simple-modular-sample): RESI API with express and postgres
+
+## License
+
+MIT
+
+# postgres-kit
+
 A lightweight TypeScript PostgreSQL data-access toolkit built on top of [`pg`](https://www.npmjs.com/package/pg).
 
 It provides a small abstraction around PostgreSQL connections and transactions, plus metadata-driven insert/update builders, batch writers, result mapping, boolean conversion, and health checking.
@@ -130,7 +548,7 @@ const user = await db.queryOne<User>(
 Executes a statement and returns the affected-row count:
 
 ```ts
-const affected = await db.execute(
+const affectedRows = await db.execute(
   "update users set active = $1 where id = $2",
   [true, id],
 )
@@ -189,7 +607,7 @@ try {
 The library can describe object fields using `Attributes`:
 
 ```ts
-const userAttributes: Attributes = {
+const userModel: Attributes = {
   id: {
     key: true,
     column: "id",
@@ -250,10 +668,10 @@ A writer can then persist objects without manually creating the insert/update SQ
 const writer = new SQLWriter<User>(
   pool,
   "users",
-  userAttributes,
+  userModel,
 )
 
-const affected = await writer.write({
+const affectedRows = await writer.write({
   id: 1,
   name: "Alice",
   active: true,
@@ -267,7 +685,7 @@ The optional `map` function can transform the application object before saving:
 const writer = new SQLWriter<User>(
   pool,
   "users",
-  userAttributes,
+  userModel,
   false,
   (user) => ({
     ...user,
@@ -286,10 +704,10 @@ The `oneIfSuccess` option makes `write()` return `1` when at least one row is af
 const writer = new BatchWriter<User>(
   pool,
   "users",
-  userAttributes,
+  userModel,
 )
 
-const affected = await writer.write(users)
+const affectedRows = await writer.write(users)
 ```
 
 For multiple statements, the batch is executed inside a transaction.
@@ -302,7 +720,7 @@ For multiple statements, the batch is executed inside a transaction.
 const writer = new BufferedBatchWriter<User>(
   pool,
   "users",
-  userAttributes,
+  userModel,
   5000,
 )
 
@@ -430,7 +848,7 @@ const statements: Statement[] = [
   },
 ]
 
-const affected = await db.executeBatch(statements)
+const affectedRows = await db.executeBatch(statements)
 ```
 
 By default, multiple statements are executed inside one transaction.
@@ -782,7 +1200,7 @@ Using parameters instead of string interpolation keeps values separate from SQL.
 Use `execute()` for commands where you need the affected row count.
 
 ```ts
-const affected = await db.execute(
+const affectedRows = await db.execute(
   "UPDATE users SET name = $1 WHERE id = $2",
   ["Alice", 10]
 )
