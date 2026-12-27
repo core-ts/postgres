@@ -45,14 +45,14 @@ interface User {
   name: string
 }
 
-async function findUser(id: string): Promise<User | null> {
+function findUser(id: string): Promise<User | null> {
   return db.queryOne<User>(
     "select id, username from users where id = $1",
     [id],
   )
 }
 
-async function createUser(id: string, username: string): Promise<number> {
+function createUser(id: string, username: string): Promise<number> {
   return db.execute(
     "insert into users (id, username) values ($1, $2)",
     [id, username],
@@ -120,13 +120,13 @@ const tx = await db.beginTransaction()
 
 try {
   await tx.execute(
-    "insert into users (id, username) values ($1, $2)",
-    ["user-001", "alice"],
+    "update users set name = $1 where id = $2",
+    ["John", 100]
   )
 
   await tx.execute(
-    "update user_profiles set display_name = $1 where user_id = $2",
-    ["Alice", "user-001"],
+    "update user_audit set updated_at = $1 where id = $2",
+    [new Date(), 100]
   )
 
   await tx.commit()
@@ -146,8 +146,14 @@ A batch is an array of `Statement` objects:
 import { Statement } from "postgres-kit"
 
 const statements: Statement[] = [
-  { query: "update users set username = $1 where id = $2", params: ["alice", "user-001"] },
-  { query: "delete from sessions where user_id = $1", params: ["user-001"] },
+  {
+    query: "insert into users(id, name) values ($1, $2)",
+    params: [1, "Alice"]
+  },
+  {
+    query: "insert into users(id, name) values ($1, $2)",
+    params: [2, "Bob"]
+  }
 ]
 
 const affectedRows = await db.executeBatch(statements)
@@ -188,7 +194,7 @@ const userModel: Attributes = {
   username: {},
   email: {},
   phone: {},
-  dateOfBirth: { column: "date_of_birth" },
+  dateOfBirth: { column: "date_of_birth", type: "date" },
 }
 
 const userMetadata = metadata(userModel)
@@ -273,11 +279,13 @@ Accepts an array of objects, builds one statement per object, and submits the st
 ```ts
 import { BatchWriter } from "postgres-kit"
 
-const userBatchWriter = new BatchWriter<User>(pool, "users", userModel)
-const affectedRows = await userBatchWriter.write([
+const users = [
   { id: "user-001", username: "alice" },
   { id: "user-002", username: "bob" },
-])
+]
+
+const batchWriter = new BatchWriter<User>(pool, "users", userModel)
+const affectedRows = await batchWriter.write(users)
 ```
 
 Its `write()` result is the total affected-row count reported by batch execution. An optional `map` transforms each object before it is written.
@@ -288,6 +296,11 @@ Accumulates objects in memory and flushes them once the configured buffer size i
 
 ```ts
 import { BufferedBatchWriter } from "postgres-kit"
+
+const users = [
+  { id: "user-001", username: "alice" },
+  { id: "user-002", username: "bob" },
+]
 
 const writer = new BufferedBatchWriter<User>(
   pool,
